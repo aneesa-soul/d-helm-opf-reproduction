@@ -557,6 +557,13 @@ Implementation (`src/dhelm_opf/baselines/`, `scripts/train_baseline.py`, `script
 * **Training-log correction:** Tianshou's `buffer[idx]` stacks `info` into the same 24-step windows as the observations (padded with the episode's first step). The training logs averaged cost, violation and feasibility over those windows, which biased them toward step 0 (and made the logged Eq. (5) sum about 24× too large). The logs now read the 24 real steps. Episode returns were not affected, nor was any evaluation result; only the cost and feasibility panels of `learning_curves.png` from runs made before this fix are biased.
 * **Evaluation** (`baselines/evaluate.py`): the same 2,400 test states, ramp sequencing and cached OPF reference as the proposed method, so gaps and feasibility compare directly. Reported per profile: the penalized reward (Eq. 5 − 10 Σz, the quantity the agents maximize, comparable in spirit to Table 2) and the Eq. (5) reward.
 
+**Follow-up runs (b) and (c): why and what.** The first 118-bus baseline runs (Tianshou settings) learned nothing: 0% feasible and about +105-110% above the OPF, no better than always choosing the middle of the action range (a = 0: 169k $/h, Σz ≈ 11 per step, of which 8.2 are generator Q limits), while the paper's 118-bus baselines are mostly feasible and within +5-12% of the proposed method. The authors' 2024 paper (Sayed et al., IEEE TPWRS 39(1), 2024; the source of the MBPO baseline and of the HELM gymnasium environment) gives two things the 2025 paper does not repeat. Both are now options, run next to the original settings so the difference is visible; the 2025 paper does not say whether its baselines used either.
+
+* **(b) `--settings paper2024`: the 2024 paper's own baseline values** (Sec. IV-C). DDPG: "Ornstein-Uhlenbeck model with a uniform random std. dev. U(0.1, 0.2) and decay rate of 10⁻⁵" (our reading: θ = 0.15 and dt = 1 as in the original DDPG paper, σ drawn from U(0.1, 0.2) at every episode start, σ_t = σ (1 − 10⁻⁵)^t over environment steps). PPO: "clip factor, entropy loss, and smoothing factor of the generalized advantage estimator ... 0.08, 0.1, and 0.7". SAC: no values given ("defaults as in their original papers"), so unchanged.
+* **(c) `--q-limits`: generator Q limits enforced by PV → PQ switching** (2024 paper, Sec. IV-E, recommendation 2 and Fig. 12: "Algorithm 1 is called a few times by changing the type of violated PV buses into PQ buses until satisfying the reactive power capacities ... This method is employed for the IEEE 118-Bus system"). Implementation (`baselines/qlimits.py`): the same D-HELM recursion with the switched bus sets and their own Eq. (12) matrix A; all violating PV buses switched per pass at their limit, at most 10 passes, no switching back, the slack bus never switched. Validated against pandapower's `runpp(enforce_q_lims=True)` (max |Δv| 6 × 10⁻⁶ p.u.) and bit-identical to the critic when nothing switches. As the paper asks, "the DCV should contain all variables" (switched buses' |v| limits are added to z) and "the reward value should be augmented with the action deviation term": dev = Σ over switched buses of |v − v^sp| / (v_max − v_min), reward Eq. (5) − ρ (Σz + dev); dev is a penalty, not a constraint, so it does not count against feasibility. **This changes the baselines' power flow, not the proposed method's**: with (c) a baseline's Q limits hold by construction, the realized voltages can differ from its setpoints, and its feasibility refers to the Q-limited operating point. The gap is still measured against the same OPF (which respects Q limits). Labelled as a departure from the 2025 paper's protocol.
+* The D-HELM change behind (c) (`DHelmNetwork.solve` / `bus_types`, `DHELMCritic.score`) is a refactor of existing code: critic outputs and gradients are bit-identical to the previous commit on 5/30/118-bus.
+* Step cost on 118-bus: 0.013 s (plain) vs 0.061 s (Q limits) per environment step, i.e. about +1 h per training run.
+
 Validation (`scripts/test_baselines.py`): gymnasium env checker; Table 1 sizes; reward and ramp window against the critic; network sizes; recurrent shapes while collecting and training; batched evaluation = stepping the environment.
 
 Cost on a 2-core CPU, per training episode: 30-bus 0.6 / 0.9 / 0.2 s (DDPG / SAC / PPO), 118-bus 2.1 / 3.5 / 0.75 s. At the paper's lengths one seed of all three takes about 25 min (5-bus), 1 h (30-bus) and 5 h (118-bus), so 5 seeds are used throughout.
@@ -567,6 +574,13 @@ Commands:
 python scripts/run_baselines.py --case case5   --name bl_case5
 python scripts/run_baselines.py --case case30  --name bl_case30
 python scripts/run_baselines.py --case case118 --name bl_case118
+
+# (b) 2024-paper settings (DDPG and PPO; SAC is unchanged)
+python scripts/run_baselines.py --case case5   --name bl24_case5   --settings paper2024 --algos ddpg ppo
+python scripts/run_baselines.py --case case30  --name bl24_case30  --settings paper2024 --algos ddpg ppo
+python scripts/run_baselines.py --case case118 --name bl24_case118 --settings paper2024 --algos ddpg ppo
+# (c) Q limits enforced (118-bus, Tianshou settings)
+python scripts/run_baselines.py --case case118 --name blq_case118 --q-limits
 ```
 
 ### 15. Remaining work

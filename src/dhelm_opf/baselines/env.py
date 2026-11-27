@@ -23,6 +23,12 @@ baselines): r_t = w_0 - w_r f_sum - rho * sum_n z_n with a FIXED
 rho = 10 (= lambda_0 of the proposed method).  The paper notes that
 adaptive (CPO-style) penalties make the replay buffer unstable for
 off-policy agents, so a fixed penalty is used.
+
+q_limits=True (option (c) of the baseline study, baselines only): the
+power flow enforces generator Q limits by PV -> PQ switching, as the
+authors' 2024 paper does for 118-bus (baselines/qlimits.py).  Then
+z also holds the |v| limits of switched buses, and the reward is
+Eq. (5) - rho (sum z + dev) with the action-deviation term dev.
 """
 
 from __future__ import annotations
@@ -48,6 +54,7 @@ class OPFEnv(gym.Env):
         rho: float = 10.0,
         episode_length: int = 24,
         ramp: RampConfig | None = RampConfig(),
+        q_limits: bool = False,
     ) -> None:
         super().__init__()
 
@@ -56,6 +63,12 @@ class OPFEnv(gym.Env):
         self.acfg = self.agent.action_config
         self.sampler = self.agent.sampler
         self.prev_slack = self.agent.case.prev_slack
+
+        self.q_limits = bool(q_limits)
+        self.qpf = None
+        if self.q_limits:
+            from dhelm_opf.baselines.qlimits import QLimitPowerFlow
+            self.qpf = QLimitPowerFlow(self.critic, self.agent.net)
 
         self.rho = float(rho)
         self.L = int(episode_length)
@@ -113,13 +126,19 @@ class OPFEnv(gym.Env):
         if self.p_g_prev is not None:
             kw = dict(p_g_prev=torch.as_tensor(self.p_g_prev, dtype=F64).reshape(1, -1),
                       p_g_s_prev=torch.as_tensor([self.p_g_s_prev], dtype=F64))
-        with torch.no_grad():
-            out = self.critic(s, a, **kw)
+        dev, n_sw = 0.0, 0
+        if self.q_limits:
+            res = self.qpf(s, a, kw.get("p_g_prev"), kw.get("p_g_s_prev"))
+            out, dev, n_sw = res.out, res.dev, len(res.switched)
+            z = np.concatenate([out.z[0].numpy(), res.z_v_switched])
+        else:
+            with torch.no_grad():
+                out = self.critic(s, a, **kw)
+            z = out.z[0].numpy()
 
         r_eq5 = float(out.r[0])
-        z = out.z[0].numpy()
         z_sum = float(z.sum())
-        reward = r_eq5 - self.rho * z_sum
+        reward = r_eq5 - self.rho * (z_sum + dev)
 
         self.p_g_prev = out.p_g[0].numpy().copy()
         self.p_g_s_prev = float(out.p_g_s[0])
@@ -132,6 +151,8 @@ class OPFEnv(gym.Env):
             "z_sum": z_sum,
             "feasible": float(np.linalg.norm(z) <= FEASIBLE_TOL),
             "helm_converged": float(out.helm.converged[0]),
+            "dev": dev,
+            "n_switched": float(n_sw),
         }
         obs = (np.zeros(self.obs_dim, np.float32) if truncated else self._obs())
         return obs, reward, False, truncated, info

@@ -30,7 +30,8 @@ def load_baseline(run_dir: str | Path):
     ckpt = torch.load(Path(run_dir) / "policy.pt", weights_only=False,
                       map_location="cpu")
     a = ckpt["args"]
-    env = OPFEnv(a["case"], seed=a["seed"], rho=a["rho"])
+    env = OPFEnv(a["case"], seed=a["seed"], rho=a["rho"],
+                 q_limits=a.get("q_limits", False))
     policy, _, _ = build(a["algo"], a["case"], env.obs_dim,
                          env.action_space.shape[0], env.action_space, 10,
                          BaselineConfig(**ckpt["config"]), "cpu")
@@ -52,7 +53,9 @@ def evaluate_baseline(policy, env: OPFEnv, states: np.ndarray, ref: dict,
 
     hidden, p_g_prev, p_g_s_prev = None, None, None
     cost = np.zeros((P, window))
-    z = np.zeros((P, window, len(critic.constraint_names)))
+    z_sum = np.zeros((P, window))
+    z_norm = np.zeros((P, window))
+    dev = np.zeros((P, window))
     r_eq5 = np.zeros((P, window))
     t0 = time.perf_counter()
 
@@ -75,6 +78,24 @@ def evaluate_baseline(policy, env: OPFEnv, states: np.ndarray, ref: dict,
             act = act.cpu().numpy() if torch.is_tensor(act) else np.asarray(act)
             act = np.clip(act, -1.0, 1.0)
 
+        if env.q_limits:
+            # PV -> PQ switching differs per sample: one sample at a time
+            p_g_new = np.zeros((P, env.n_g))
+            p_g_s_new = np.zeros(P)
+            for k in range(P):
+                res = env.qpf(s_t[k], act[k],
+                              None if p_g_prev is None else p_g_prev[k],
+                              None if p_g_prev is None else p_g_s_prev[k:k + 1])
+                zk = np.concatenate([res.out.z[0].numpy(), res.z_v_switched])
+                cost[k, t] = float(res.out.f_sum[0])
+                z_sum[k, t], z_norm[k, t] = zk.sum(), np.linalg.norm(zk)
+                dev[k, t] = res.dev
+                r_eq5[k, t] = float(res.out.r[0])
+                p_g_new[k], p_g_s_new[k] = res.out.p_g[0].numpy(), float(res.out.p_g_s[0])
+            p_g_prev, p_g_s_prev = p_g_new, p_g_s_new
+            continue
+
+        with torch.no_grad():
             kw = {}
             if p_g_prev is not None:
                 kw = dict(p_g_prev=torch.as_tensor(p_g_prev, dtype=F64),
@@ -82,22 +103,23 @@ def evaluate_baseline(policy, env: OPFEnv, states: np.ndarray, ref: dict,
             out = critic(torch.as_tensor(s_t, dtype=F64),
                          torch.as_tensor(act, dtype=F64), **kw)
 
+        zt = out.z.numpy()
         cost[:, t] = out.f_sum.numpy()
-        z[:, t] = out.z.numpy()
+        z_sum[:, t], z_norm[:, t] = zt.sum(axis=1), np.linalg.norm(zt, axis=1)
         r_eq5[:, t] = out.r.numpy()
         p_g_prev, p_g_s_prev = out.p_g.numpy(), out.p_g_s.numpy()
 
     seconds = time.perf_counter() - t0
-    cost_f, z_f = cost.reshape(S), z.reshape(S, -1)
-    viol = z_f.sum(axis=1)
-    feas = np.linalg.norm(z_f, axis=1) <= FEASIBLE_TOL
+    cost_f = cost.reshape(S)
+    viol = z_sum.reshape(S)
+    feas = z_norm.reshape(S) <= FEASIBLE_TOL
 
     ok = ref["converged"]
     opf = ref["cost"]
     gap = np.full(S, np.nan)
     gap[ok] = (cost_f[ok] - opf[ok]) / opf[ok]
 
-    reward_pen = (r_eq5 - env.rho * z.sum(axis=2)).sum(axis=1)
+    reward_pen = (r_eq5 - env.rho * (z_sum + dev)).sum(axis=1)
     return {
         "states": S, "profiles": P,
         "feasible": float(feas.mean()),
@@ -111,5 +133,6 @@ def evaluate_baseline(policy, env: OPFEnv, states: np.ndarray, ref: dict,
         "reward_penalized_per_profile_mean": float(reward_pen.mean()),
         "reward_penalized_per_profile_std": float(reward_pen.std()),
         "cost_per_profile_mean": float(cost.sum(axis=1).mean()),
+        "dev_mean": float(dev.mean()),
         "ms_per_state": 1e3 * seconds / S,
     }

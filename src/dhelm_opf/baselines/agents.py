@@ -22,6 +22,19 @@ Tianshou's own examples:
   warm-up episodes; replay buffer holding all transitions;
 * recurrent training windows: stack_num = 24 (the whole episode, as for
   the proposed method).
+
+settings="paper2024" (option (b) of the baseline study): the values the
+authors give for their own baselines in the 2024 paper (Sayed et al.,
+IEEE TPWRS 39(1), Sec. IV-C), which the 2025 paper builds on:
+* DDPG: "The noise model ... is set as the Ornstein-Uhlenbeck model with
+  a uniform random std. dev. U(0.1, 0.2) and decay rate of 1e-5."  Our
+  reading: OU with theta = 0.15, dt = 1 (the original DDPG paper's
+  process); sigma drawn from U(0.1, 0.2) at the start of every episode
+  and multiplied by (1 - 1e-5)^t, t = environment steps so far.
+* PPO: "the clip factor, entropy loss, and smoothing factor of the
+  generalized advantage estimator are set at 0.08, 0.1, and 0.7".
+* SAC: no values given ("remaining parameters ... at defaults as in
+  their original papers"), so SAC is unchanged.
 """
 
 from __future__ import annotations
@@ -32,7 +45,7 @@ import numpy as np
 import torch
 from torch import nn
 from tianshou.data import PrioritizedVectorReplayBuffer, VectorReplayBuffer
-from tianshou.exploration import GaussianNoise
+from tianshou.exploration import BaseNoise, GaussianNoise
 from tianshou.policy import DDPGPolicy, PPOPolicy, SACPolicy
 from torch.distributions import Independent, Normal
 
@@ -61,6 +74,40 @@ class BaselineConfig:
     ppo_repeat: int = 10
     warmup_episodes: int = 10
     stack_num: int = 24
+    settings: str = "tianshou"    # or "paper2024" (see module docstring)
+    episode_length: int = 24
+
+
+SETTINGS = ("tianshou", "paper2024")
+PAPER2024 = dict(ou_sigma=(0.1, 0.2), ou_decay=1e-5, ou_theta=0.15,
+                 ppo_clip=0.08, ppo_ent=0.1, ppo_gae=0.7)
+
+
+class DecayingOUNoise(BaseNoise):
+    """Ornstein-Uhlenbeck exploration noise of the 2024 paper:
+    x <- x - theta x + sigma_t N(0, 1) (dt = 1), with sigma drawn from
+    U(sigma_lo, sigma_hi) at every episode start (and x reset to 0) and
+    sigma_t = sigma (1 - decay)^t over all environment steps."""
+
+    def __init__(self, sigma=(0.1, 0.2), decay=1e-5, theta=0.15,
+                 episode_length=24) -> None:
+        super().__init__()
+        self.lo, self.hi = sigma
+        self.decay, self.theta, self.L = decay, theta, episode_length
+        self.t = 0
+        self.reset()
+
+    def reset(self) -> None:
+        self._x = 0.0
+        self.sigma = np.random.uniform(self.lo, self.hi)
+
+    def __call__(self, size, mu=None):
+        if self.t % self.L == 0:
+            self.reset()
+        sigma_t = self.sigma * (1.0 - self.decay) ** self.t
+        self._x = self._x - self.theta * self._x + sigma_t * np.random.normal(size=size)
+        self.t += 1
+        return self._x
 
 
 def dist_fn(*logits):
@@ -123,6 +170,8 @@ def build(algo: str, case: str, obs_dim: int, act_dim: int, action_space,
           device: str = "cpu"):
     """Return (policy, buffer) for one algorithm on one case."""
 
+    if cfg.settings not in SETTINGS:
+        raise ValueError(f"settings must be one of {SETTINGS}")
     spec = get_case(case)
     h, sizes, bs = spec.hidden, CRITIC_SIZES[case], spec.batch_size
 
@@ -133,7 +182,10 @@ def build(algo: str, case: str, obs_dim: int, act_dim: int, action_space,
             actor, torch.optim.Adam(actor.parameters(), lr=cfg.lr),
             critic, torch.optim.Adam(critic.parameters(), lr=cfg.lr),
             tau=cfg.tau, gamma=cfg.gamma,
-            exploration_noise=GaussianNoise(sigma=cfg.ddpg_noise),
+            exploration_noise=(
+                GaussianNoise(sigma=cfg.ddpg_noise) if cfg.settings == "tianshou"
+                else DecayingOUNoise(PAPER2024["ou_sigma"], PAPER2024["ou_decay"],
+                                     PAPER2024["ou_theta"], cfg.episode_length)),
             action_space=action_space, action_scaling=False,
             action_bound_method="clip",
         )
@@ -164,10 +216,14 @@ def build(algo: str, case: str, obs_dim: int, act_dim: int, action_space,
                               device=device, bounded_mean=True).to(device)
         critic = VCritic(obs_dim, sizes, device).to(device)
         params = list(actor.parameters()) + list(critic.parameters())
+        ppo = (dict(clip=0.2, ent=0.01, gae=0.95) if cfg.settings == "tianshou"
+               else dict(clip=PAPER2024["ppo_clip"], ent=PAPER2024["ppo_ent"],
+                         gae=PAPER2024["ppo_gae"]))
         policy = StablePPOPolicy(
             actor, critic, torch.optim.Adam(params, lr=cfg.lr), dist_fn,
-            discount_factor=cfg.gamma, eps_clip=0.2, gae_lambda=0.95,
-            vf_coef=0.5, ent_coef=0.01, advantage_normalization=True,
+            discount_factor=cfg.gamma, eps_clip=ppo["clip"],
+            gae_lambda=ppo["gae"], vf_coef=0.5, ent_coef=ppo["ent"],
+            advantage_normalization=True,
             reward_normalization=True, max_grad_norm=0.5,
             deterministic_eval=True,
             action_space=action_space, action_scaling=False,

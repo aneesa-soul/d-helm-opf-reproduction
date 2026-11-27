@@ -305,15 +305,22 @@ class DHELMCritic(torch.nn.Module):
             Passed to the D-HELM (fixed number of terms; for tests).
         """
 
+        p_g_prev_pu = None
+        if self.ramping and p_g_prev is not None:
+            p_g_prev_pu = torch.as_tensor(p_g_prev, dtype=DTYPE) / self.dhelm.base_mva
+
+        out = self.dhelm(s, a_hat, N=N, p_g_prev=p_g_prev_pu)
+        return self.score(out, p_g_s_prev)
+
+    def score(self, out, p_g_s_prev: torch.Tensor | None = None) -> CriticOutput:
+        """Eqs. (15), (16), (5), (6) from a power-flow solution `out`
+        (a DHelmOutput: voltages, injections and the specs).  Split from
+        forward() so another power-flow solution (the baselines'
+        Q-limit variant, baselines/qlimits.py) is scored identically."""
+
         cfg = self.config
         base = self.dhelm.base_mva
         B_s = self.dhelm.B_s
-
-        p_g_prev_pu = None
-        if self.ramping and p_g_prev is not None:
-            p_g_prev_pu = torch.as_tensor(p_g_prev, dtype=DTYPE) / base
-
-        out = self.dhelm(s, a_hat, N=N, p_g_prev=p_g_prev_pu)
         specs = out.specs
 
         # ---- (15) slack p_g: injection minus everything else on the bus

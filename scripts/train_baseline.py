@@ -25,7 +25,7 @@ import torch
 from tianshou.data import Collector
 from tianshou.env import DummyVectorEnv
 
-from dhelm_opf.baselines.agents import ALGOS, BaselineConfig, build
+from dhelm_opf.baselines.agents import ALGOS, SETTINGS, BaselineConfig, build
 from dhelm_opf.baselines.env import OPFEnv
 
 
@@ -37,6 +37,10 @@ def parse_args(argv=None):
     p.add_argument("--episodes", type=int, default=1000)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--rho", type=float, default=10.0, help="fixed violation penalty")
+    p.add_argument("--settings", choices=SETTINGS, default="tianshou",
+                   help="paper2024: the 2024 paper's DDPG noise and PPO values")
+    p.add_argument("--q-limits", action="store_true",
+                   help="PV->PQ switching at generator Q limits (2024 paper, 118-bus)")
     p.add_argument("--device", default="cpu")
     p.add_argument("--out", default="results/baselines")
     p.add_argument("--name", default=None)
@@ -82,10 +86,10 @@ def main(argv=None) -> None:
 
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
-    cfg = BaselineConfig()
+    cfg = BaselineConfig(settings=args.settings)
     L = 24
 
-    env = OPFEnv(args.case, seed=args.seed, rho=args.rho)
+    env = OPFEnv(args.case, seed=args.seed, rho=args.rho, q_limits=args.q_limits)
     envs = DummyVectorEnv([lambda: env])
     envs.seed(args.seed)
 

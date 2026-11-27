@@ -54,6 +54,7 @@ from dhelm_opf.environment.uncertainty import (
     UncertaintyConfig,
     WIND_SGEN_TYPE,
 )
+from dhelm_opf.helm.embedding import HelmProblem
 from dhelm_opf.helm.problem import build_helm_problem_from_network
 from dhelm_opf.helm.recursion import build_A
 from dhelm_opf.helm.solver import HelmSolverConfig
@@ -451,12 +452,13 @@ class DHelmNetwork(torch.nn.Module):
 
         return e_re, e_im
 
-    def eq14_mismatch(self, v_re, v_im, specs: DHelmSpecs) -> torch.Tensor:
+    def eq14_mismatch(self, v_re, v_im, specs: DHelmSpecs,
+                      buses: tuple | None = None) -> torch.Tensor:
         """Per-sample max of the Eq. (14a)-(14c) mismatches."""
 
         e_re, e_im = self.compute_e(v_re, v_im)
 
-        B_q, B_v = self.B_q_idx, self.B_v_idx
+        B_q, B_v = buses if buses is not None else (self.B_q_idx, self.B_v_idx)
 
         err_14b = complex_abs(e_re[:, B_q] - specs.p[:, B_q],
                               e_im[:, B_q] - specs.q[:, B_q])
@@ -465,7 +467,7 @@ class DHelmNetwork(torch.nn.Module):
         err_14c = torch.abs(e_re[:, B_v] - specs.p[:, B_v])
 
         parts = [err_14a, err_14c]
-        if len(self.B_q) > 0:
+        if len(B_q) > 0:
             parts.append(err_14b)
 
         return torch.cat(parts, dim=1).amax(dim=1)
@@ -502,11 +504,39 @@ class DHelmNetwork(torch.nn.Module):
             a_hat = a_hat.unsqueeze(0)
 
         specs = self.specs(s, a_hat, p_g_prev)
+        return self.solve(specs, N=N)
 
-        batch = s.shape[0]
+    def bus_types(self, B_v, B_q):
+        """(B_v_idx, B_q_idx, A_LU, A_piv) for other PV / PQ bus sets
+        (PV -> PQ switching, baselines/qlimits.py).  Same Eq. (12) A."""
+
+        dev = self.A_LU.device
+        problem = HelmProblem(
+            Y=self.Y_re.cpu().numpy() + 1j * self.Y_im.cpu().numpy(),
+            e_sp=np.zeros(self.n_bus, dtype=complex), v_s=1.0 + 0j,
+            B_s=self.B_s, B_v=tuple(B_v), B_q=tuple(B_q))
+        A, _, _ = build_A(problem)
+        A_LU, A_piv = torch.linalg.lu_factor(
+            torch.tensor(A, dtype=DTYPE, device=dev))
+        return (torch.as_tensor(list(B_v), dtype=torch.long, device=dev),
+                torch.as_tensor(list(B_q), dtype=torch.long, device=dev),
+                A_LU, A_piv)
+
+    def solve(self, specs: DHelmSpecs, N: int | None = None,
+              types: tuple | None = None) -> DHelmOutput:
+        """Algorithm 1 for given specs.  `types` = bus_types(...) to use
+        other PV / PQ sets; default: the network's own."""
+
+        if types is None:
+            B_v, B_q, A_LU, A_piv = (self.B_v_idx, self.B_q_idx,
+                                     self.A_LU, self.A_piv)
+        else:
+            B_v, B_q, A_LU, A_piv = types
+
+        batch = specs.p.shape[0]
         n_bus = self.n_bus
-        B_q, B_v, B_s = self.B_q_idx, self.B_v_idx, self.B_s
-        n_bv = len(self.B_v)
+        B_s = self.B_s
+        n_bv = len(B_v)
 
         cfg = self.solver_config
         n_max = N if N is not None else cfg.n_max
@@ -582,7 +612,7 @@ class DHelmNetwork(torch.nn.Module):
             b_n = torch.cat([b_re, b_im, U_n], dim=1)        # (batch, 2|B|+|B_v|)
 
             # ---- x_n = A^{-1} b_n (one LU solve for the batch) -------
-            x_n = torch.linalg.lu_solve(self.A_LU, self.A_piv, b_n.T).T
+            x_n = torch.linalg.lu_solve(A_LU, A_piv, b_n.T).T
 
             V_re_n = x_n[:, :n_bus]
             V_im_n = x_n[:, n_bus:2 * n_bus]
@@ -608,7 +638,7 @@ class DHelmNetwork(torch.nn.Module):
             # ---- Algorithm 1, step 4: Eq. (14) check, outside graph --
             with torch.no_grad():
                 mismatch = self.eq14_mismatch(
-                    v_re.detach(), v_im.detach(), specs
+                    v_re.detach(), v_im.detach(), specs, (B_q, B_v)
                 )
                 converged = mismatch <= cfg.epsilon
 

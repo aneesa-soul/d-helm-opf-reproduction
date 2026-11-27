@@ -32,7 +32,7 @@ from pathlib import Path
 import numpy as np
 
 from dhelm_opf.algorithms.setup import make_agent
-from dhelm_opf.baselines.agents import ALGOS
+from dhelm_opf.baselines.agents import ALGOS, SETTINGS
 from dhelm_opf.baselines.evaluate import evaluate_baseline, load_baseline
 from dhelm_opf.environment.cases import get_case
 from dhelm_opf.models.action_config import RampConfig
@@ -50,6 +50,8 @@ def main() -> None:
     p.add_argument("--episodes", type=int, default=None,
                    help="default: the paper's Table 2 training length")
     p.add_argument("--device", default="cpu")
+    p.add_argument("--settings", choices=SETTINGS, default="tianshou")
+    p.add_argument("--q-limits", action="store_true")
     p.add_argument("--n-states", type=int, default=2400)
     p.add_argument("--runs", default="results/baselines")
     p.add_argument("--out", default="results/experiments")
@@ -72,7 +74,8 @@ def main() -> None:
             cmd = [sys.executable, "scripts/train_baseline.py", "--algo", algo,
                    "--case", args.case, "--episodes", str(episodes),
                    "--seed", str(seed), "--device", args.device,
-                   "--out", args.runs, "--name", name, "--quiet"]
+                   "--out", args.runs, "--name", name, "--quiet",
+                   "--settings", args.settings] + (["--q-limits"] if args.q_limits else [])
             res = subprocess.run(cmd, capture_output=True, text=True)
             if res.returncode != 0:
                 print(res.stdout[-2000:], res.stderr[-4000:])
@@ -120,17 +123,20 @@ def main() -> None:
         rp, rps = ms("reward_penalized_per_profile_mean")
         r5, _ = ms("reward_per_profile_mean")
         c, _ = ms("cost_per_profile_mean")
+        dv, _ = ms("dev_mean")
         summary.append({"algo": algo, "seeds": len(sel), "gap_mean": g, "gap_std": gs,
                         "feasible_mean": fe, "feasible_std": fs,
                         "reward_penalized_per_profile": rp, "reward_penalized_std": rps,
-                        "reward_eq5_per_profile": r5, "cost_per_profile": c})
+                        "reward_eq5_per_profile": r5, "cost_per_profile": c,
+                        "dev_mean": dv})
     with open(out_dir / "summary.csv", "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=list(summary[0]))
         w.writeheader()
         w.writerows(summary)
 
+    pen = "10 (sum(z) + dev), Q limits enforced" if args.q_limits else "10 sum(z)"
     print(f"\n{args.name} ({args.case}): {len(args.seeds)} seeds, {episodes} episodes, "
-          f"reward = Eq. 5 - 10 sum(z)")
+          f"settings {args.settings}, reward = Eq. 5 - {pen}")
     print(f"{'algo':6s} {'gap (mean ± std)':>20s} {'feasible':>16s} "
           f"{'reward/profile':>18s} {'Eq.5 reward':>12s} {'cost/profile':>13s}")
     for s in summary:
